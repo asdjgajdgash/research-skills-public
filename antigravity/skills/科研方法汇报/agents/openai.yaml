@@ -1,0 +1,3 @@
+interface:
+  display_name: "科研方法汇报"
+  short_description: "根据论文、程序和实验结果制作带可编辑流程图与结果图的汇报演示文稿"

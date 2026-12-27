@@ -1,0 +1,3 @@
+interface:
+  display_name: "三维科研机理图"
+  short_description: "生成论文所用的无字三维底图、可编辑标注和高分辨率成图"
