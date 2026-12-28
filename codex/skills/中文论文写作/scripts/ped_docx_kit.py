@@ -185,27 +185,82 @@ def native_math(s: str, size_pt: float = 10.0):
     return node
 
 
-def add_styled_text(p, text: str, math_sz: float = 10.0) -> None:
-    """Parse inline {{LaTeX}} OMML math and ^^[1-2] superscript citations."""
+def _add_bib_ref_field(p, ref_num: int, *, superscript: bool = True) -> None:
+    """Insert a genuine Word REF cross-reference field pointing to bookmark _Ref_Bib_{ref_num}."""
+    def _mk_run():
+        r = p.add_run()
+        if superscript:
+            r.font.superscript = True
+        return r
+
+    r_begin = _mk_run()
+    r_begin._r.append(el("w:fldChar", w_fldCharType="begin"))
+
+    r_instr = _mk_run()
+    instr = el("w:instrText")
+    instr.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    instr.text = f" REF _Ref_Bib_{ref_num} \\h "
+    r_instr._r.append(instr)
+
+    r_sep = _mk_run()
+    r_sep._r.append(el("w:fldChar", w_fldCharType="separate"))
+
+    r_val = _mk_run()
+    r_val.text = str(ref_num)
+
+    r_end = _mk_run()
+    r_end._r.append(el("w:fldChar", w_fldCharType="end"))
+
+
+def _add_citation_group(p, inner: str, *, superscript: bool = True, use_xref: bool = True) -> None:
+    """Render [k], [a-b], or [a,b] using Word REF cross-reference fields (default) or plain text."""
+    def _lit(s: str):
+        r = p.add_run(s)
+        if superscript:
+            r.font.superscript = True
+
+    if not use_xref:
+        _lit(f"[{inner}]")
+        return
+
+    _lit("[")
+    for pi, part in enumerate(inner.split(",")):
+        if pi > 0:
+            _lit(",")
+        part = part.strip()
+        if "-" in part or "–" in part:
+            sep = "–" if "–" in part else "-"
+            a, b = part.split(sep, 1)
+            _add_bib_ref_field(p, int(a.strip()), superscript=superscript)
+            _lit("-")
+            _add_bib_ref_field(p, int(b.strip()), superscript=superscript)
+        else:
+            _add_bib_ref_field(p, int(part), superscript=superscript)
+    _lit("]")
+
+
+def add_styled_text(p, text: str, math_sz: float = 10.0, *, use_xref: bool = True) -> None:
+    """Parse inline {{LaTeX}} OMML math, ^^[1-2] superscript citations, and @@[15] inline citations (Word REF cross-refs by default)."""
     text = str(text)
     start, n = 0, len(text)
     while start < n:
         i_math = text.find("{{", start)
         i_sup = text.find("^^[", start)
-        cands = [x for x in (i_math, i_sup) if x >= 0]
+        i_inl = text.find("@@[", start)
+        cands = [x for x in (i_math, i_sup, i_inl) if x >= 0]
         if not cands:
             p.add_run(text[start:])
             break
         nxt = min(cands)
         if nxt > start:
             p.add_run(text[start:nxt])
-        if nxt == i_sup:
+        if nxt in (i_sup, i_inl):
+            is_sup = (nxt == i_sup)
             end_s = text.find("]", nxt + 3)
             if end_s < 0:
                 p.add_run(text[nxt:])
                 break
-            r = p.add_run(text[nxt + 2:end_s + 1])
-            r.font.superscript = True
+            _add_citation_group(p, text[nxt + 3:end_s], superscript=is_sup, use_xref=use_xref)
             start = end_s + 1
         else:
             i, depth, end = nxt + 2, 0, -1
@@ -336,6 +391,8 @@ def setup_ped_doc(columns: int = 1) -> Document:
     for mode in doc.settings.element.xpath(".//w:compatSetting"):
         if mode.get(qn("w:name")) == "compatibilityMode":
             mode.set(qn("w:val"), "15")
+    if doc.settings.element.find(qn("w:updateFields")) is None:
+        doc.settings.element.append(el("w:updateFields", w_val="true"))
     return doc
 
 
@@ -366,7 +423,7 @@ def add_p(doc: Document, text: str, indent: bool = True, style_name: str = "Norm
     return p
 
 
-def add_eq(doc: Document, formula: str, num: int, full_width: bool = False):
+def add_eq(doc: Document, formula: str, num: int | str, full_width: bool = False):
     use_2col = (getattr(doc, "_ped_columns", 1) == 2)
     if use_2col and full_width:
         switch_columns(doc, 1)
@@ -530,12 +587,22 @@ def add_ped_figure(doc: Document, img_path: Path, cap_cn: str, cap_en: str, widt
     switch_columns(doc, 2)
 
 
-def add_references(doc: Document, refs: list[tuple[str, str, str | None]]) -> None:
-    """Append GB/T 7714-2015 references; bilingual Chinese entries share one number with aligned English next line."""
+def add_references(doc: Document, refs: list[tuple[str | int, str, str | None]], *, add_bookmarks: bool = True) -> None:
+    """Append GB/T 7714-2015 references with Word bookmarks (_Ref_Bib_k) for native cross-references."""
     add_h1(doc, "参考文献")
-    for num, main_ref, en_ref in refs:
+    for idx, (num, main_ref, en_ref) in enumerate(refs, 1):
         p = doc.add_paragraph(style="Ref Text")
-        p.add_run(f"{num} {main_ref}")
+        m_num = re.search(r"(\d+)", str(num))
+        k = int(m_num.group(1)) if m_num else idx
+        if add_bookmarks:
+            p.add_run("[")
+            bm_id = str(100 + k)
+            p._p.append(el("w:bookmarkStart", w_id=bm_id, w_name=f"_Ref_Bib_{k}"))
+            p.add_run(str(k))
+            p._p.append(el("w:bookmarkEnd", w_id=bm_id))
+            p.add_run(f"] {main_ref}")
+        else:
+            p.add_run(f"[{k}] {main_ref}")
         if en_ref:
             p2 = doc.add_paragraph(style="Ref Text")
             p2.paragraph_format.first_line_indent = Cm(0)
@@ -551,9 +618,11 @@ def verify_ped_docx(
     expected_tbls: int,
     expected_refs: int,
     single_column: bool = True,
+    check_xref: bool = True,
+    expected_app_eqs: dict[str, int] | None = None,
     extra_banned: list[str] | None = None,
 ) -> dict:
-    """Run all 7 mandatory OOXML, typography, citation-order, and de-coding checks."""
+    """Run all 7 mandatory OOXML, typography, citation-order, cross-reference, and de-coding checks."""
     with zipfile.ZipFile(path, "r") as zf:
         root = etree.fromstring(zf.read("word/document.xml"))
         media = [n for n in zf.namelist() if n.startswith("word/media/")]
@@ -567,7 +636,7 @@ def verify_ped_docx(
     paras = root.xpath(".//w:body/w:p", namespaces=ns)
 
     # 1. Zero syntax/template/LaTeX residue
-    bad_syntax = ["{{", "}}", "^^[", "**", "```", "待补", "待终校", "TODO", "TBD", "\\bm", "\\rm", "\\"]
+    bad_syntax = ["{{", "}}", "^^[", "@@[", "**", "```", "待补", "待终校", "TODO", "TBD", "\\bm", "\\rm", "\\"]
     found = [tok for tok in bad_syntax if tok in texts]
     assert not found, f"Syntax residue found: {found}"
 
@@ -581,17 +650,26 @@ def verify_ped_docx(
         m_styles = set(root.xpath(".//m:r/m:rPr/m:sty/@m:val", namespaces=ns))
         assert "i" in m_styles and "p" in m_styles, f"Missing OMML styles: {m_styles}"
 
-    # 4. Sequential numbered display equations (1)..(expected_eqs)
+    # 4. Sequential numbered display equations (1)..(expected_eqs) & optional Appendix equations
     eq_nums = []
+    app_eqs: dict[str, list[int]] = {}
     for p in paras:
         if p.xpath(".//m:oMath", namespaces=ns) and p.xpath(".//w:tab", namespaces=ns):
             ptxt = "".join(p.xpath(".//w:t/text()", namespaces=ns))
             m = re.search(r"\((\d+)\)\s*$", ptxt)
             if m:
                 eq_nums.append(int(m.group(1)))
+            else:
+                ma = re.search(r"\(([A-Z])-(\d+)\)\s*$", ptxt)
+                if ma:
+                    app_eqs.setdefault(ma.group(1), []).append(int(ma.group(2)))
     assert eq_nums == list(range(1, expected_eqs + 1)), f"Equation numbering mismatch: {eq_nums}"
+    if expected_app_eqs:
+        for letter, count in expected_app_eqs.items():
+            got = app_eqs.get(letter, [])
+            assert got == list(range(1, count + 1)), f"Appendix {letter} equation mismatch: {got}"
 
-    # 5. Sequential first-appearance citations [1]..[expected_refs]
+    # 5. Sequential first-appearance citations [1]..[expected_refs] + Word REF cross-reference integrity
     body_text = ""
     for p in paras:
         t = "".join(p.xpath(".//w:t/text()", namespaces=ns))
@@ -610,6 +688,20 @@ def verify_ped_docx(
                 if k not in seen:
                     seen.append(k)
     assert seen == list(range(1, expected_refs + 1)), f"Citation order/coverage mismatch: {seen}"
+
+    bib_bms = sorted(
+        [b for b in root.xpath(".//w:bookmarkStart/@w:name", namespaces=ns) if b.startswith("_Ref_Bib_")],
+        key=lambda s: int(s.split("_")[-1]),
+    )
+    instrs = ["".join(el_i.xpath(".//text()")).strip() for el_i in root.xpath(".//w:instrText", namespaces=ns)]
+    ref_fields = [s for s in instrs if s.startswith("REF _Ref_Bib_")]
+    if check_xref and expected_refs > 0:
+        assert bib_bms == [f"_Ref_Bib_{k}" for k in range(1, expected_refs + 1)], f"Bib bookmark mismatch: {bib_bms}"
+        assert len(ref_fields) > 0, "Expected Word REF cross-reference fields for citations, found 0"
+        bm_set = set(bib_bms)
+        for rf in ref_fields:
+            m_rf = re.match(r"REF (_Ref_Bib_\d+)\b", rf)
+            assert m_rf and m_rf.group(1) in bm_set, f"Broken Word REF cross-reference target: {rf}"
 
     # 6. De-coding blacklist
     banned = ["Batch A", "Batch B", "DEV/CAL", "SHA-256", "Oracle"] + (extra_banned or [])
@@ -633,10 +725,13 @@ def verify_ped_docx(
     return dict(
         paragraphs=len(paras),
         equations=len(eq_nums),
+        appendix_equations={k: len(v) for k, v in app_eqs.items()},
         omath_nodes=len(omaths),
         figures=len(media),
         tables=len(tables),
         citations=len(seen),
+        bookmarks=len(bib_bms),
+        ref_fields=len(ref_fields),
         sections=len(secs),
         cols=cols_seq,
     )
